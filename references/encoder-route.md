@@ -1,6 +1,6 @@
 # 预训练编码器路线（重点方案：ModernBERT）
 
-**状态：规格定案，脚本未实现。** `train.py` 仍只走 TF-IDF→SVD + LightGBM/树模型；本文件是流程文档，不是代码先例。共享脚本的改动按 `cases/README.md` 的规则，由首个编码器案例的 NOTES.md 驱动。
+**状态：规格定案，脚本未实现。** `train.py` 仍只走 TF-IDF→SVD + LightGBM/树模型；本文件是流程文档，不是代码先例。共享脚本的改动按 `../cases/README.md` 的规则，由首个编码器案例的 NOTES.md 驱动。
 
 现行 L2/L3 链（TF-IDF→SVD 稠密向量 + stats 算子 + LightGBM）在同一条业务上更小、更快、更便宜。编码器只在下面几条同时成立时才划得来：
 
@@ -23,12 +23,19 @@
 | 中文 | `feynmanzhao/chinese-modernbert-large-wwm`（论文 2510.12285 同作者） | 0.4B；8192 | 模型卡核实；CLUE 上除 WSC 明显偏低外接近 RoBERTa-wwm-large |
 | 中文 | `qihoo360/Zhinao-ChineseModernBert` | Base 级（除 Embedding 外约 100M）；8192 | 模型卡声明 CLUE 综合超 RoBERTa-wwm-large，未逐项核实 |
 | 中文兜底 | 中文 RoBERTa-wwm | — | 现成方案，无长上下文优势 |
+| 中文短文本 | `BAAI/bge-small-zh-v1.5` | 23.95M/4 层、512 维；512 | config 与 C-MTEB 核实（MIT）；C-MTEB 均分 57.82、检索 61.77；fp32 95MB，int8 约 24MB |
+| 中文短文本（更强） | `BAAI/bge-base-zh-v1.5` | 102M/12 层、768 维；512 | config 与 C-MTEB 核实（MIT）；检索 69.49，接近 large 的 70.46；fp32 407MB |
+| 长文 / 多语 | `BAAI/bge-m3` | 567M/24 层、1024 维；8192 | config 核实；稠密 + 稀疏 + 多向量，100+ 语；fp32 2.27GB，出在线预算 |
 | 多语 | `jhu-clsp/mmBERT`（small/base/large） | 1800+ 语言、3T+ tokens，ModernBERT 架构 | 发布博客核实；各尺寸参数量未逐项核实 |
 | 英文 + 代码 | `chandar-lab/NeoBERT` | 250M、4096；SwiGLU + Pre-RMSNorm，28 层 | **未核实**：论文声称 4K 上比 ModernBERT-base 快约 47%，属单篇论文单硬件，必须本机复测；上下文只有 ModernBERT 的一半 |
 | 英文 + 代码（长文） | `nomic-ai/nomic-bert-2048` 及长上下文变体 | 137M；基座 2048，8192 属变体 | **未核实**：各变体的原生上下文与许可需逐个核对模型卡 |
 | 零样本（另一任务形态） | GLiNER（`urchade/GLiNER`、`knowledgator/gliner-*`） | ~200M；默认上下文短，长变体存在 | 见 §1b；它不是分类头，导出与门禁形态都不同 |
 
 原版 ModernBERT 只吃英文 + 代码，中文会碎成字节级 token，不要直接用在中文任务上。
+
+**候选顺序按语料与长度分**，不是按榜单排名：中文短文本（日报、工单、评分）先试 `bge-small-zh-v1.5`——目前唯一同时落在两条硬约束内的中文候选（int8 约 24MB，落在 50MB 资产预算里；512 token 覆盖短文本），它的 C-MTEB 检索分只有 61.77，精度不够时退到 `bge-base-zh-v1.5`（69.49）。超出 512 token、或需要多语，才轮到 ModernBERT 一族与 `bge-m3`（后者 fp32 2.27GB，只能当长文多语档）。三者的参数量、C-MTEB 明细与未核实项见 `embedding-candidates.md`。
+
+这三者都是句子嵌入模型而非分类器：接入只走形 B（冻结编码器当 L3 + 线性头 + `[dense | stats]`），检索场景 query 侧要加官方指令前缀，分类/打分任务不加。
 
 ## 1b. 任务形态：嵌入、跨度头、零样本标签器
 
@@ -54,7 +61,7 @@
 合成标注（LLM，含难负样本）→ 微调 或 冻结嵌入 + 线性头 → 导出 ONNX → int8 动态量化 → 双层门禁 → manifest.json 扩展字段
 ```
 
-在线（与 `runtime/DESIGN.md`「编码器路线」一节对应）：
+在线（与 `../runtime/DESIGN.md`「编码器路线」一节对应）：
 
 ```
 tokenizer（Rust tokenizers crate，tokenizer.json 随资产交付）→ encoder.onnx → 池化（mean/cls）→（可选）拼接 stats_ops → 头/阈值
@@ -118,7 +125,7 @@ tokenizer（Rust tokenizers crate，tokenizer.json 随资产交付）→ encoder
 
 ## 7. 未决问题（待首个编码器案例驱动）
 
-- 中文 backbone 钉哪个（Chinese ModernBERT large / qihoo360 base 级 / mmBERT），是否按语料语言在多通道里分开编译。
+- 中文 backbone 钉哪个：短文本档先试 `bge-small-zh-v1.5`（目前唯一同时过两条硬约束的中文候选），长文档在 Chinese ModernBERT large / qihoo360 base 级 / mmBERT 里选；是否按语料语言在多通道里分开编译。
 - 冻结嵌入形态要不要预计算缓存（离线取嵌入 → 线性头），缓存失效与重编译的触发条件。
 - 池化选择（mean vs cls）是否固化成策略字段。
 - int8 漂移在业务真值集上的可接受阈值。
@@ -126,12 +133,13 @@ tokenizer（Rust tokenizers crate，tokenizer.json 随资产交付）→ encoder
 - NeoBERT 是否进候选：上下文 4096 对长文通道是硬上限，速度优势是单篇论文的单硬件数字；在没有编码器案例可测之前，它留在候选表里、不进配方。
 - 零样本标签器的身份：当阶段 2 的合成标注来源，还是在线的 token 分类资产？前者不出 ONNX，后者要按形 A 导出并通过双层门禁，两条路的验收完全不同。
 - 混合语料（中文正文 + 英文标识符，如「SQLite 的 concurrency 在写密集下不行」）上的边界 F1：现有全部候选都没有这个数，而它才是本仓业务语料的实际形态。
-- 首个案例目录（`cases/<name>/`）什么时候开：按 `cases/README.md`，脚本改动必须由案例 NOTES 的缺陷驱动，编码器路线同样等这个案例。
+- 首个案例目录（`cases/<name>/`）什么时候开：按 `../cases/README.md`，脚本改动必须由案例 NOTES 的缺陷驱动，编码器路线同样等这个案例。
 
 ## 参考来源
 
 - 论文 *Smarter, Better, Faster, Longer*（arXiv 2412.13663）：架构、8192 扩展方式、预训练配方、GLUE 成绩。
 - `answerdotai/ModernBERT-base` 模型卡（含 ONNX 文件清单、许可、评测量表）。
+- `BAAI/bge-small-zh-v1.5` / `bge-base-zh-v1.5` / `bge-m3` 模型卡与各自 `config.json`（C-MTEB 表、维度与上下文、MIT 许可）。
 - Answer.AI 发布博客（2024-12-19）与官方 GLUE 微调 notebook（超参、flash-attn 建议）。
 - philschmid《Fine-tune classifier with ModernBERT in 2025》（通用分类超参）。
 - `feynmanzhao/chinese-modernbert-large-wwm` 模型卡与 arXiv 2510.12285（中文 backbone、CLUE 协议）。

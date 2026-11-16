@@ -19,7 +19,7 @@
 
 ## 编码器路线（第 ③ 段替换，未实现）
 
-预训练编码器的在线形态与现有链路同构，只换掉特征段（规格见 `encoder-route.md`）：
+预训练编码器的在线形态与现有链路同构，只换掉特征段（规格见 `../references/encoder-route.md`）：
 
 ```
 输入文本 batch
@@ -34,3 +34,20 @@
 - 形 B（冻结编码器当 L3）：`encoder.onnx` 占现在 `embed.onnx` 的位置，L2 与门禁完全不动，迁移成本最低
 - 导出限制：编码器 ONNX 须关 flash attention（eager），unpadding 丢失；现行 batch=1 单请求形态不受影响（unpadding 是批内不等长的优化，吃它好处的是训练吞吐）
 - 交付精度默认 int8 动态量化：149M 级编码器约 127MB / 短序列 CPU 约 10ms 量级，热替换体积与现有 50MB 级不同量级
+
+## 生成式路线（整条链替换，未实现）
+
+判别式链路产不出定长结构化文本，只能整体换掉：规格见 `../references/decoder-route.md`。
+
+```
+输入文本 batch
+  ↓ ①（可选）L4: stats_ops / 规则截断
+  ↓ ② L2': GGUF 模型常驻（llama.cpp / llama-cpp-rs）+ GBNF grammar 约束
+  ↓ ③ 文本输出 → schema 校验（定长、槽位齐全、slug 形态）→ 失败重试或丢弃
+  ↓ ④ 逐条交调用方的写门（如 k10r 的 ingest(fact)），本层不落库
+```
+
+- **契约不同构**：没有 `probabilities`，`manifest.threshold` 与低置信带语义失效。门禁换成三个字段——`schema_ok`（结构合法率）、`field_truth`（字段级人工真值率）、`empty_rate`（空数组率，防模型学成沉默）。
+- **常驻**：1.5B q4_k_m 约 1.1GB 权重常驻内存，与 ONNX 链路并存时按通道选路，不共用 session。
+- **热替换**：整包 `gguf` 原子 rename；运行时挂 adapter（`--lora`）与量化基座的组合另需验证（合并 + 量化后 adapter 不再存在）。
+- **grammar 的边界**：只约束结构与字符形态，不约束语义；类型词表开放时连类型合法性都管不了——那部分只能靠数据与门禁。
